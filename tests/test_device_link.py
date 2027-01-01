@@ -1,4 +1,4 @@
-"""使用隔离的监控记录、临时证书、回环服务和当前用户的 DPAPI。"""
+"""验证 V3 同步、回环服务和各平台凭据存储边界。"""
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,6 +10,8 @@ import ssl
 import subprocess
 import threading
 import time
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,29 @@ from tests.test_collaboration import Runtime
 from tests.test_desktop_consultation import wait_until
 from tests.test_device_pairs import message, pair
 from tests.test_local_pairs import PairFiles
+
+
+class MacKeychainProfileTest(unittest.TestCase):
+    def test_restart_reads_keychain_and_honors_logout_marker(self):
+        with TemporaryDirectory() as folder:
+            monitor = DesktopMonitor(folder)
+            credentials = {}
+
+            def keychain(path, profile_json=None):
+                if profile_json is None:
+                    return credentials.get(path)
+                credentials[path] = profile_json
+
+            with patch('link.device_link.sys', SimpleNamespace(platform='darwin')), \
+                    patch('link.device_link._keychain', side_effect=keychain):
+                link = DeviceLink(monitor)
+                link._profiles = [dict(url='https://example.com', user_id='alice',
+                                       device_id='mac', token='sample-token')]
+                link._save()
+                self.assertFalse(link._path.exists())
+                self.assertEqual(DeviceLink(monitor).scope, ('https://example.com', 'alice', 'mac'))
+                link._logout_marker.touch()
+                self.assertEqual(DeviceLink(monitor).error, 'logout_pending')
 
 
 class DeviceLinkTest(PairFiles):
@@ -403,7 +428,7 @@ class DeviceLinkTest(PairFiles):
     def test_unreadable_logout_marker_blocks_restore_until_explicit_retry(self):
         self.login()
         self.replies['logout'] = 500, dict(v=3, ok=False, error='internal_error')
-        with patch('link.device_link.write_json', side_effect=PermissionError()):
+        with patch.object(self.link, '_save', side_effect=ValueError('credentials_unavailable')):
             with self.assertRaisesRegex(ValueError, 'logout_pending'):
                 self.link.request('logout', {})
         self.link.close()
