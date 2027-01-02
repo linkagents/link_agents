@@ -1,12 +1,14 @@
 """同账号设备的登录、凭据和 V3 同步。连接状态和本机配对共用监控锁。"""
 from base64 import b64decode, b64encode
 import ctypes
+import hashlib
 import http.client
 import json
 import math
 import re
 import secrets
 import sqlite3
+import sys
 from threading import Lock, Thread
 import time
 from urllib.parse import urlsplit
@@ -48,6 +50,24 @@ def _dpapi(data, *, protect):
         return ctypes.string_at(result.data, result.size)
     finally:
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
+
+
+def _keychain(path, profile_json=None):
+    # 按数据目录隔离钥匙串条目，明确使用系统后端。
+    try:
+        from keyring.backends.macOS import Keyring
+        from keyring.errors import KeyringError
+    except ImportError:
+        raise ValueError('credentials_unavailable') from None
+    service = 'Link Agents V3'
+    account = hashlib.sha256(bytes(path.resolve())).hexdigest()
+    try:
+        keychain = Keyring()
+        if profile_json is None:
+            return keychain.get_password(service, account)
+        keychain.set_password(service, account, profile_json)
+    except KeyringError:
+        raise ValueError('credentials_unavailable') from None
 
 
 def _site(url):
@@ -208,10 +228,14 @@ class DeviceLink:
         self.generation = 0
         self._reset('')
         try:
-            encoded = read_json(self._path)
-            if not encoded:
+            if sys.platform == 'darwin':
+                raw = _keychain(self._path)
+            else:
+                encoded = read_json(self._path)
+                raw = _dpapi(b64decode(encoded, validate=True), protect=False) if encoded else None
+            if not raw:
                 return
-            self._profiles = json.loads(_dpapi(b64decode(encoded, validate=True), protect=False))
+            self._profiles = json.loads(raw)
             profile = next((p for p in self._profiles if p.get('token')), None)
         except (ValueError, OSError, TypeError):
             self.error = 'credentials_unavailable'
@@ -242,8 +266,12 @@ class DeviceLink:
 
     def _save(self):
         try:
-            raw = json.dumps(self._profiles).encode()
-            write_json(self._path, b64encode(_dpapi(raw, protect=True)).decode('ascii'))
+            raw = json.dumps(self._profiles)
+            if sys.platform == 'darwin':
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                _keychain(self._path, raw)
+            else:
+                write_json(self._path, b64encode(_dpapi(raw.encode(), protect=True)).decode('ascii'))
             self._logout_marker.unlink(missing_ok=True)
         except (ValueError, OSError):
             raise ValueError('credentials_unavailable') from None

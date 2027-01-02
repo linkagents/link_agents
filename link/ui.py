@@ -36,6 +36,21 @@ MAX_BODY = 8192
 
 
 def _acquire_singleton(root):
+    if sys.platform == 'darwin':
+        import fcntl
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        permissions = root.stat()
+        if permissions.st_uid != os.getuid() or permissions.st_mode & 0o077:
+            raise RuntimeError('LA data directory must be private to the current macOS user.')
+        handle = (root / '.ui.lock').open('a+b')
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException as exc:
+            handle.close()
+            if isinstance(exc, BlockingIOError):
+                raise RuntimeError('LA is already running for this data directory.') from None
+            raise
+        return handle
     if os.name != 'nt':
         return None
     key = str(root.resolve()).casefold()
@@ -207,7 +222,10 @@ class UiServer(ThreadingHTTPServer):
             self.monitor.close()
         finally:
             if self._singleton is not None:
-                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._singleton))
+                if sys.platform == 'darwin':
+                    self._singleton.close()
+                else:
+                    ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._singleton))
                 self._singleton = None
 
     def handle_error(self, request, client_address):
